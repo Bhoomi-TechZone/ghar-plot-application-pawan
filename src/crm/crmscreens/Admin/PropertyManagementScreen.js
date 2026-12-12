@@ -23,6 +23,8 @@ import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
 import LinearGradient from 'react-native-linear-gradient';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { launchImageLibrary } from 'react-native-image-picker';
+import * as FileSystem from 'expo-file-system/legacy';
+import * as Sharing from 'expo-sharing';
 import CrossPlatformAlert from '../../../utils/crossPlatformAlert';
 import {
   getAllProperties,
@@ -45,6 +47,7 @@ const PropertyManagementScreen = ({ navigation }) => {
   const [isAdmin, setIsAdmin] = useState(false);
   const [imageErrors, setImageErrors] = useState({}); // Track image loading errors
   const [showPostModal, setShowPostModal] = useState(false);
+  const [exportingExcel, setExportingExcel] = useState(false);
 
   // Helper function to get correct image URL based on property source
   const getPropertyImageUrl = useCallback((imageData, isPostedByAdmin) => {
@@ -563,6 +566,101 @@ const PropertyManagementScreen = ({ navigation }) => {
     setShowPostModal(true);
   };
 
+  // Export all properties as Excel (.xlsx)
+  const handleExportExcel = async () => {
+    if (exportingExcel) return;
+    try {
+      setExportingExcel(true);
+      const tokenKeys = ['crm_auth_token', 'adminToken', 'admin_token', 'crm_admin_token'];
+      let token = null;
+      for (const key of tokenKeys) {
+        const val = await AsyncStorage.getItem(key);
+        if (val && val !== 'null' && val !== 'undefined') {
+          token = val;
+          break;
+        }
+      }
+
+      if (!token) {
+        CrossPlatformAlert.alert('Authentication Required', 'Please login again as Admin to export Excel.');
+        return;
+      }
+
+      const exportUrl = 'https://gharplotbackend.gntechnology.de/api/properties/export-excel';
+      const fileDate = new Date().toISOString().slice(0, 10);
+      const fileName = `all_properties_${fileDate}.xlsx`;
+
+      if (Platform.OS === 'web') {
+        const response = await fetch(exportUrl, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!response.ok) throw new Error(`Export failed (${response.status})`);
+        const blob = await response.blob();
+        const url = window.URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fileName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.URL.revokeObjectURL(url);
+        CrossPlatformAlert.alert('Success', 'Properties Excel downloaded!');
+        return;
+      }
+
+      const baseDir = FileSystem.cacheDirectory || FileSystem.documentDirectory;
+      if (!baseDir) {
+        throw new Error('Device storage directory is unavailable');
+      }
+      const fileUri = `${baseDir}${fileName}`;
+      const downloadRes = await FileSystem.downloadAsync(exportUrl, fileUri, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+      if (downloadRes.status !== 200) {
+        throw new Error(`Export failed with server status ${downloadRes.status}`);
+      }
+
+      if (Platform.OS === 'android') {
+        const permissions = await FileSystem.StorageAccessFramework.requestDirectoryPermissionsAsync();
+        if (!permissions.granted) {
+          CrossPlatformAlert.alert('Cancelled', 'Folder permission was not granted to save the Excel file.');
+          return;
+        }
+        const base64Data = await FileSystem.readAsStringAsync(downloadRes.uri, {
+          encoding: FileSystem.EncodingType.Base64,
+        });
+        const mimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+        const destUri = await FileSystem.StorageAccessFramework.createFileAsync(
+          permissions.directoryUri,
+          fileName,
+          mimeType
+        );
+        await FileSystem.writeAsStringAsync(destUri, base64Data, {
+          encoding: FileSystem.EncodingType.Base64,
+        });
+        CrossPlatformAlert.alert('Excel Downloaded', `${fileName} saved successfully!`);
+        return;
+      }
+
+      const canShare = await Sharing.isAvailableAsync();
+      if (canShare) {
+        await Sharing.shareAsync(downloadRes.uri, {
+          mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          dialogTitle: 'All Properties Excel',
+          UTI: 'com.microsoft.excel.xlsx',
+        });
+      } else {
+        CrossPlatformAlert.alert('Downloaded', `Excel saved to:\n${downloadRes.uri}`);
+      }
+    } catch (err) {
+      console.error('Excel export error:', err);
+      CrossPlatformAlert.alert('Export Failed', err?.message || 'Could not download properties Excel.');
+    } finally {
+      setExportingExcel(false);
+    }
+  };
+
   const handlePickFiles = () => {
     const options = {
       mediaType: 'mixed', // 'photo', 'video', or 'mixed'
@@ -751,13 +849,30 @@ const PropertyManagementScreen = ({ navigation }) => {
 
       {/* HEADER */}
       <LinearGradient colors={['#fff', '#fff']} style={styles.header}>
-        <TouchableOpacity
-          style={styles.addBtn}
-          onPress={navigateToAddProperty}
-        >
-          <Icon name="add" size={18} color="#000" />
-          <Text style={styles.addText}>Post Property</Text>
-        </TouchableOpacity>
+        <View style={styles.headerActionRow}>
+          <TouchableOpacity
+            style={[styles.addBtn, { flex: 1, marginHorizontal: 0 }]}
+            onPress={navigateToAddProperty}
+          >
+            <Icon name="add" size={18} color="#000" />
+            <Text style={styles.addText}>Post Property</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.exportBtn]}
+            onPress={handleExportExcel}
+            disabled={exportingExcel}
+          >
+            {exportingExcel ? (
+              <ActivityIndicator size="small" color="#fff" />
+            ) : (
+              <>
+                <Icon name="download-outline" size={18} color="#fff" />
+                <Text style={styles.exportText}>Export Excel</Text>
+              </>
+            )}
+          </TouchableOpacity>
+        </View>
 
         {/* STATS */}
         <View style={styles.statsRow}>
@@ -1172,6 +1287,36 @@ const styles = StyleSheet.create({
   headerSub: {
     color: '#E0E7FF',
     fontSize: 12,
+  },
+
+  headerActionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginTop: 8,
+    marginHorizontal: 12,
+  },
+
+  exportBtn: {
+    flexDirection: 'row',
+    backgroundColor: '#16a34a',
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    elevation: 2,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.12,
+    shadowRadius: 4,
+  },
+
+  exportText: {
+    color: '#fff',
+    fontSize: 13,
+    fontWeight: '700',
   },
 
   addBtn: {
